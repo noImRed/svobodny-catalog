@@ -1,0 +1,35 @@
+# Local configuration and secrets
+local.properties
+opencode.json
+.env
+.env.*
+
+# Signing keys
+*.jks
+*.keystore
+
+# Research materials (not part of the published app)
+reverse-api/
+
+# Build output and Gradle caches
+.gradle/
+build/
+app/build/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+out/
+.kotlin/
+
+# IDE and editor files
+.idea/
+.vscode/
+.virtual_documents/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Local backup files
+*.backup

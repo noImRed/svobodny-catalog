@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">Свободный каталог</string>
+    <string name="error_network">Проверьте подключение и попробуйте ещё раз. Соединение защищено штатной TLS-проверкой; она не отключается.
+
+%1$s</string>
+    <string name="error_download">Загрузка остановлена. APK не передан установщику.
+
+%1$s</string>
+    <string name="error_install">Android не принял пакет: %1$s</string>
+    <string name="rating_and_votes">★ %1$.1f · %2$s отзывов</string>
+    <string name="rating_only">★ %1$.1f</string>
+    <string name="download_progress">Скачано %1$s из %2$s</string>
+    <string name="download_install">Скачать и установить</string>
+    <string name="install_action">Установить</string>
+    <string name="preparing_install">Подготовка установки…</string>
+    <string name="package_verified">Пакет проверен. Готов к передаче Android.</string>
+    <string name="install_handed_to_android">Установка передана Android</string>
+    <string name="install_completed">Установка завершена</string>
+    <string name="install_failed">Установка не выполнена</string>
+    <string name="waiting_android_confirmation">Ожидается подтверждение системного установщика…</string>
+</resources>
