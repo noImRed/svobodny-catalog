@@ -3,7 +3,6 @@ package ru.svobodny.catalog.app;
 import android.app.Activity;
 import android.content.pm.PackageManager;
 import android.os.Build;
-import android.widget.LinearLayout;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -13,7 +12,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -28,6 +31,7 @@ import ru.svobodny.catalog.install.ApkVerifier;
 import ru.svobodny.catalog.network.RuStoreClient;
 import ru.svobodny.catalog.ui.DetailPanel;
 import ru.svobodny.catalog.util.Urls;
+import ru.svobodny.catalog.util.Xxh64;
 
 /**
  * Owns the full "download → verify → stage → install" pipeline and all of its
@@ -57,6 +61,10 @@ public final class InstallFlow {
         void setCurrentPage(String page);
         /** Called on the main thread after a successful install/update of the given card. */
         void onInstallCompleted(AppInfo app);
+        /** Called on the main thread after a declined or failed system install; the card is rebuilt. */
+        void onInstallFailed(AppInfo app);
+        /** Called on the main thread when a download job ends (finished, failed or paused). */
+        void onDownloadSettled();
     }
 
     /**
@@ -87,6 +95,34 @@ public final class InstallFlow {
     private AppInfo pendingInstall;
     private boolean installSettingsOpen;
 
+    /** Serialises worker jobs: a resumed download waits until the paused one has exited. */
+    private final Object downloadLock = new Object();
+    /** A partial APK kept on disk after a pause or a network break, ready to be resumed. */
+    private static final class Resumable {
+        final String packageName;
+        final long appId;
+        final File partial;
+        final long size;
+        /** Catalog versionCode the download was started for (0 if unknown). */
+        final long catalogVersionCode;
+
+        Resumable(String packageName, long appId, File partial, long size, long catalogVersionCode) {
+            this.packageName = packageName;
+            this.appId = appId;
+            this.partial = partial;
+            this.size = size;
+            this.catalogVersionCode = catalogVersionCode;
+        }
+    }
+    /** Paused or interrupted downloads, one per app (keyed by appId); each is resumed from its own card. */
+    private final Map<Long, Resumable> resumables = new ConcurrentHashMap<>();
+    /** appId of the download that is running or was started last. */
+    private volatile long activeAppId;
+    /** Set when the transfer is stopped by leaving the card (keep the bytes) rather than by Cancel (drop them). */
+    private volatile boolean keepPartialOnStop;
+    /** True once the APK is fully on disk and only verification/staging is left. */
+    private volatile boolean stagingPhase;
+
     public InstallFlow(Host host, RuStoreClient client) {
         this.host = host;
         this.client = client;
@@ -101,19 +137,93 @@ public final class InstallFlow {
 
     public boolean hasStagedPackage(AppInfo app) { return stagedPackage.matches(app); }
 
-    /** Called when navigating to a different app card: drop a staged APK for another package. */
-    public void maybeDiscardStagedForOtherPackage(String packageName) {
-        StagedPackage.State state = stagedPackage.get();
-        if (state.apk != null && !packageName.equals(state.packageName)) stagedPackage.clear();
+    /**
+     * Drops only what no longer fits this card: its own APK or download of an older catalog
+     * version. Entries of other apps are never touched. Returns a notice or null.
+     */
+    public String discardStaleFor(AppInfo app) {
+        String expired = purgeExpired();
+        StagedPackage.State staged = stagedPackage.get(app.appId);
+        if (staged.apk != null && app.packageName.equals(staged.packageName)
+                && app.versionCode > 0 && staged.versionCode > 0 && app.versionCode != staged.versionCode) {
+            clearStaged(app.appId);
+            return "Вышла новая версия. Готовый APK прежней версии удалён — скачайте новую.";
+        }
+        Resumable r = resumables.get(app.appId);
+        boolean ownRunning = downloadRunning && activeAppId == app.appId;
+        if (r != null && !ownRunning && app.packageName.equals(r.packageName)
+                && app.versionCode > 0 && r.catalogVersionCode > 0 && app.versionCode != r.catalogVersionCode) {
+            discardResumable(app.appId);
+            return "Вышла новая версия. Незавершённая загрузка прежней версии удалена.";
+        }
+        return expired;
     }
 
-    /** Cancels an in-flight download if navigation happens. */
+    /** Drops every entry older than the retention period, with its file. Returns a notice or null. */
+    private String purgeExpired() {
+        long now = System.currentTimeMillis();
+        boolean any = false;
+        for (DownloadStore.Entry entry : DownloadStore.loadAll(host.context())) {
+            if (!DownloadStore.isExpired(entry, now)) continue;
+            if (DownloadStore.KIND_PARTIAL.equals(entry.kind) && downloadRunning && entry.appId == activeAppId) continue;
+            if (DownloadStore.KIND_READY.equals(entry.kind)) clearStaged(entry.appId);
+            else discardResumable(entry.appId);
+            any = true;
+        }
+        return any ? "Готовый или незавершённый файл хранился больше суток и удалён." : null;
+    }
+
+    /**
+     * Restores every download kept from an earlier session: unfinished partial files and verified
+     * APKs. Must run before {@link #purgeOrphanedApks()}.
+     */
+    public void restorePersistedDownload() {
+        long now = System.currentTimeMillis();
+        for (DownloadStore.Entry entry : DownloadStore.loadAll(host.context())) {
+            File file = new File(entry.filePath);
+            if (DownloadStore.isExpired(entry, now) || !file.isFile()) {
+                DownloadStore.remove(host.context(), entry.kind, entry.appId);
+                file.delete();
+                continue;
+            }
+            if (DownloadStore.KIND_READY.equals(entry.kind)) {
+                stagedPackage.set(file, entry.packageName, entry.appId, entry.stagedVersionCode, entry.signatures);
+            } else {
+                resumables.put(entry.appId, new Resumable(entry.packageName, entry.appId, file,
+                        entry.expectedSize, entry.catalogVersionCode));
+            }
+        }
+    }
+
+    /**
+     * Leaving the card or the app pauses an unfinished download: the bytes already received
+     * stay on disk and the card offers to continue them.
+     */
     public void cancelForNavigation() {
-        if (downloadRunning) cancelDownload(null);
+        // A complete APK is never thrown away by leaving the card: verification finishes in the background.
+        if (downloadRunning && stagingPhase) return;
+        keepPartialOnStop = true;
+        stopTransfer(null);
     }
 
+    /** The user pressed Cancel: stops a running download or discards a paused one. */
     public void cancelDownload(DetailPanel panel) {
-        if (!downloadRunning) return;
+        keepPartialOnStop = false;
+        stopTransfer(panel);
+    }
+
+    private void stopTransfer(DetailPanel panel) {
+        if (!downloadRunning) {
+            // Paused: nothing is running, so the partial file is dropped here (Cancel on the card).
+            AppInfo shown = pendingInstall;
+            if (!keepPartialOnStop && shown != null) discardResumable(shown.appId);
+            if (panel != null) {
+                panel.restoreInstallLabel(host.string(R.string.download_install));
+                panel.hideProgressPanel();
+                panel.hideCancelButton();
+            }
+            return;
+        }
         downloadGeneration++;
         downloadCancelled.set(true);
         downloadRunning = false;
@@ -126,6 +236,50 @@ public final class InstallFlow {
             panel.hideProgressPanel();
             panel.hideCancelButton();
         }
+    }
+
+    /** True when a paused or interrupted download of this card can be continued from disk. */
+    public boolean hasResumable(AppInfo app) {
+        Resumable r = resumables.get(app.appId);
+        return r != null && !downloadRunning && r.packageName.equals(app.packageName)
+                && (app.versionCode <= 0 || r.catalogVersionCode <= 0 || r.catalogVersionCode == app.versionCode);
+    }
+
+    /** Shows the paused state of this card's download (continue / cancel), if there is one. */
+    public void applyDownloadState(DetailPanel panel, AppInfo app) {
+        if (panel == null || app == null || !hasResumable(app)) return;
+        Resumable r = resumables.get(app.appId);
+        long received = Math.min(r.partial.length(), r.size);
+        if (panel.installButton != null) panel.installButton.setText("Продолжить загрузку");
+        panel.showProgressPanel();
+        panel.showCancelButton();
+        if (panel.progressText != null) {
+            panel.progressText.setText("Загрузка на паузе: "
+                    + ru.svobodny.catalog.util.FormatUtils.fileSize(received) + " из "
+                    + ru.svobodny.catalog.util.FormatUtils.fileSize(r.size)
+                    + ". «Продолжить» докачает с этого места.");
+        }
+        if (panel.progressBar != null) {
+            panel.progressBar.setIndeterminate(false);
+            panel.progressBar.setProgress(r.size > 0 ? (int) (received * 1000L / r.size) : 0);
+        }
+    }
+
+    private String partialName(long appId, long size) {
+        return ApkDownloader.TEMP_PREFIX + appId + "-" + size + ".part";
+    }
+
+    /** Deletes one app's paused partial file and its stored entry. Other apps are not affected. */
+    private void discardResumable(long appId) {
+        Resumable r = resumables.remove(appId);
+        if (r != null) r.partial.delete();
+        DownloadStore.remove(host.context(), DownloadStore.KIND_PARTIAL, appId);
+    }
+
+    /** Deletes one app's staged APK and its stored entry. Other apps are not affected. */
+    private void clearStaged(long appId) {
+        stagedPackage.clear(appId);
+        DownloadStore.remove(host.context(), DownloadStore.KIND_READY, appId);
     }
 
     // ---- download ----------------------------------------------------------
@@ -142,11 +296,13 @@ public final class InstallFlow {
      * of a first install; the rest of the pipeline is identical.
      */
     public void beginDownload(AppInfo app, DetailPanel panel, UpdateState update) {
-        if (downloadRunning || (activeDownloadTask != null && !activeDownloadTask.isDone())) {
+        if (downloadRunning) {
             host.toastShort("Загрузка уже выполняется");
             return;
         }
         downloadCancelled.set(false);
+        keepPartialOnStop = false;
+        stagingPhase = false;
         final int job = ++downloadGeneration;
         downloadRunning = true;
         host.setCurrentPage("details");
@@ -158,7 +314,7 @@ public final class InstallFlow {
             panel.showCancelButton();
         }
         updateDownloadProgress(job, 0, 0, "Запрашиваем ссылку у RuStore…", panel);
-        activeDownloadTask = host.submitWorker(() -> {
+        activeDownloadTask = host.submitWorker(() -> { synchronized (downloadLock) {
             File downloaded = null;
             StagedPackage.State backup = null;
             try {
@@ -181,15 +337,30 @@ public final class InstallFlow {
                 downloader.checkDiskSpace(expectedSize);
                 updateDownloadProgress(job, 0, expectedSize,
                         "Скачиваем " + ru.svobodny.catalog.util.FormatUtils.fileSize(expectedSize), panel);
-                downloaded = downloader.download(downloadUrl, expectedSize);
+                File partial = new File(host.cacheDir(), partialName(app.appId, expectedSize));
+                Resumable previous = resumables.get(app.appId);
+                if (previous != null && !previous.partial.equals(partial)) discardResumable(app.appId); // other size: unusable
+                activeAppId = app.appId;
+                resumables.put(app.appId, new Resumable(app.packageName, app.appId, partial, expectedSize, app.versionCode));
+                DownloadStore.save(host.context(), new DownloadStore.Entry(DownloadStore.KIND_PARTIAL,
+                        app.packageName, app.appId, app.versionCode, 0, expectedSize, partial.getAbsolutePath(),
+                        System.currentTimeMillis(), new ArrayList<>()));
+                downloaded = downloader.download(downloadUrl, expectedSize, partial);
+                resumables.remove(app.appId);
+                DownloadStore.remove(host.context(), DownloadStore.KIND_PARTIAL, app.appId);
+                stagingPhase = true;
+                verifyHashIfPlainApk(downloaded, fileInfo.optString("hash", ""));
                 downloaded = unwrapArchive(downloaded, job);
                 ApkVerifier.verify(downloaded, app, link.optLong("versionCode", -1), host.packageManager());
                 if (isDownloadCancelled(job)) throw new DownloadCancelledException();
-                backup = stagedPackage.take();
+                backup = stagedPackage.take(app.appId);
                 if (backup.apk != null) backup.apk.delete();
+                List<String> signatures = ru.svobodny.catalog.util.SignatureUtils.normalizeSignatures(app.signatures);
                 stagedPackage.set(downloaded, app.packageName, app.appId,
-                        link.optLong("versionCode", -1),
-                        ru.svobodny.catalog.util.SignatureUtils.normalizeSignatures(app.signatures));
+                        link.optLong("versionCode", -1), signatures);
+                DownloadStore.save(host.context(), new DownloadStore.Entry(DownloadStore.KIND_READY,
+                        app.packageName, app.appId, app.versionCode, link.optLong("versionCode", -1),
+                        downloaded.length(), downloaded.getAbsolutePath(), System.currentTimeMillis(), signatures));
                 downloaded = null;
                 final String verifiedMessage = host.string(R.string.package_verified);
                 host.runOnMain(() -> {
@@ -203,6 +374,8 @@ public final class InstallFlow {
             } catch (DownloadCancelledException e) {
                 if (downloaded != null) downloaded.delete();
                 restoreBackup(backup);
+                if (!keepPartialOnStop) discardResumable(app.appId);
+                if (job == downloadGeneration) downloadRunning = false; // before the UI thread reads the state
                 if (job == downloadGeneration) downloadRunning = false;
                 host.runOnMain(() -> {
                     if (job != downloadGeneration || panel == null) return;
@@ -214,26 +387,37 @@ public final class InstallFlow {
             } catch (Exception e) {
                 if (downloaded != null) downloaded.delete();
                 restoreBackup(backup);
+                // A network break (including the link request failing offline) keeps the bytes
+                // for a resume; a failed verification or any other error drops them.
+                boolean network = ApkDownloader.keepsPartial(e, stagingPhase);
+                if (!network) discardResumable(app.appId);
+                if (job == downloadGeneration) downloadRunning = false; // before the UI thread reads the state
                 host.runOnMain(() -> {
                     if (job != downloadGeneration || panel == null) return;
                     // Mirror the original: a cancelled transfer never raises the error dialog.
-                    if (downloadCancelled.get() || e instanceof DownloadCancelledException) {
-                        panel.restoreInstallLabel(host.string(R.string.download_install));
-                        panel.hideProgressPanel();
-                    panel.hideCancelButton();
-                    return;
-                }
                     panel.restoreInstallLabel(host.string(R.string.download_install));
                     panel.hideProgressPanel();
                     panel.hideCancelButton();
-                host.showDownloadError(host.string(R.string.error_download,
-                        ru.svobodny.catalog.util.FormatUtils.safeError(e)));
+                    applyDownloadState(panel, app);
+                    if (downloadCancelled.get() || e instanceof DownloadCancelledException) return;
+                    String detail = host.string(R.string.error_download,
+                        ru.svobodny.catalog.util.FormatUtils.safeError(e));
+                    if (network && hasResumable(app)) {
+                        detail = "Нет соединения с интернетом или связь оборвалась. Загрузка сохранена: "
+                                + "нажмите «Продолжить», когда связь появится, — докачка пойдёт с того же места.";
+                    } else if (hasResumable(app)) {
+                        detail += "\n\nЗагрузка сохранена: нажмите «Продолжить», чтобы докачать с места обрыва.";
+                    }
+                    host.showDownloadError(detail);
                 });
             } finally {
-                if (job == downloadGeneration) downloadRunning = false;
+                boolean current = job == downloadGeneration;
+                if (current) downloadRunning = false;
+                stagingPhase = false;
                 activeDownloader = null;
+                if (current) host.runOnMain(host::onDownloadSettled);
             }
-        });
+        } });
     }
 
     /**
@@ -242,13 +426,7 @@ public final class InstallFlow {
      * as is; a wrapper is unpacked and the APK entry becomes the staged file.
      */
     private File unwrapArchive(File downloadedZip, int job) throws Exception {
-        boolean isZip;
-        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(downloadedZip, "r")) {
-            byte[] magic = new byte[4];
-            isZip = raf.read(magic) == 4 && magic[0] == 'P' && magic[1] == 'K'
-                    && magic[2] == 3 && magic[3] == 4;
-        }
-        if (!isZip) return downloadedZip;
+        if (!isZipFile(downloadedZip)) return downloadedZip;
         File apk = null;
         try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(downloadedZip)) {
             java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zip.entries();
@@ -269,6 +447,28 @@ public final class InstallFlow {
         if (apk == null) throw new java.io.IOException("В скачанном архиве нет APK");
         downloadedZip.delete();
         return apk;
+    }
+
+    static boolean isZipFile(File file) throws java.io.IOException {
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
+            byte[] magic = new byte[4];
+            return raf.read(magic) == 4 && magic[0] == 'P' && magic[1] == 'K'
+                    && magic[2] == 3 && magic[3] == 4;
+        }
+    }
+
+    /**
+     * Checks the APK against {@code fileInfo.hash} (XXH64 of the whole file, §6.2). A ZIP
+     * wrapper is skipped: the hash semantics for wrapped downloads are not established, and
+     * the package signature check still applies to the unpacked APK.
+     */
+    private static void verifyHashIfPlainApk(File file, String expectedHash) throws Exception {
+        if (!expectedHash.matches("[0-9a-fA-F]{16}")) return;
+        if (isZipFile(file)) return;
+        String actual = Xxh64.hexOf(file);
+        if (!actual.equalsIgnoreCase(expectedHash)) {
+            throw new java.io.IOException("Контрольная сумма файла не совпадает с ответом API");
+        }
     }
 
     private void extractEntry(java.util.zip.ZipFile zip, java.util.zip.ZipEntry entry, File target, int job)
@@ -370,7 +570,12 @@ public final class InstallFlow {
     // ---- install ------------------------------------------------------------
 
     public void installStagedApk(DetailPanel panel) {
-        StagedPackage.State staged = stagedPackage.get();
+        AppInfo app = pendingInstall;
+        if (app == null) {
+            host.toastLong("Не удалось определить пакет для установки");
+            return;
+        }
+        StagedPackage.State staged = stagedPackage.get(app.appId);
         if (staged.apk == null || !staged.apk.isFile()) {
             host.toastLong("Проверенный APK не найден — скачайте его заново");
             return;
@@ -380,16 +585,11 @@ public final class InstallFlow {
             else host.showLegacyInstallPermissionDialog();
             return;
         }
-        AppInfo app = pendingInstall;
-        if (app == null) {
-            host.toastLong("Не удалось определить пакет для установки");
-            return;
-        }
         if (!app.packageName.equals(staged.packageName) || app.appId != staged.appId
                 || (app.versionCode > 0 && app.versionCode != staged.versionCode)
                 || (!app.signatures.isEmpty()
                         && !ru.svobodny.catalog.util.SignatureUtils.normalizeSignatures(app.signatures).equals(staged.signatures))) {
-            stagedPackage.clear();
+            clearStaged(app.appId);
             host.toastLong("Данные карточки изменились — скачайте пакет заново");
             return;
         }
@@ -402,22 +602,19 @@ public final class InstallFlow {
         final File apk = staged.apk;
         host.runOnWorker(() -> {
             try {
-                ApkInstaller.install(host.context(), apk, app.packageName, progress ->
+                ApkInstaller.install(host.context(), apk, app.packageName, staged.versionCode, progress ->
                         host.runOnMain(() -> {
                             if (panel != null && panel.progressBar != null) panel.progressBar.setProgress(progress);
                         }));
-                stagedPackage.clear();
+                clearStaged(app.appId);
                 host.runOnMain(() -> {
                     // markInstallStarted() recorded WAITING; re-read it here so a very
                     // fast successful install cannot be overwritten by stale UI text.
                     applyInstallResult(panel);
                 });
             } catch (Exception e) {
-                host.runOnMain(() -> {
-                    applyInstallResult(panel);
-                    host.toastLong(host.string(R.string.error_install,
-                            ru.svobodny.catalog.util.FormatUtils.safeError(e)));
-                });
+                // ApkInstaller has already recorded the failure; the card shows it once.
+                host.runOnMain(() -> applyInstallResult(panel));
             }
         });
     }
@@ -451,20 +648,24 @@ public final class InstallFlow {
             // "latest version") reflect the fresh install or update.
             host.onInstallCompleted(app);
         } else if (status == InstallStatusReceiver.STATUS_FAILURE) {
-            String message = preferences.getString(InstallStatusReceiver.KEY_MESSAGE, "");
-            if (panel != null) {
-                if (panel.installButton != null) panel.restoreInstallLabel(host.string(R.string.download_install));
-                if (panel.progressText != null) panel.progressText.setText(
-                        message.isEmpty() ? host.string(R.string.install_failed) : host.string(R.string.error_install, message));
-                panel.hideProgressPanel();
-            }
+            // The system installer was declined or failed. The APK that was offered is no longer
+            // offered either: drop it and rebuild the card from the real state. The receiver has
+            // already shown the reason in a toast.
             InstallStatusReceiver.clearInstallResult(host.context());
+            clearStaged(app.appId);
+            host.runOnMain(() -> host.onInstallFailed(app));
         }
     }
 
-    public void cleanupStagedApk() {
-        stagedPackage.clear();
+    /**
+     * Clears a stale "handed to Android" state left by a process that died before the
+     * PackageInstaller result arrived (see {@link ApkInstaller#reconcileStaleInstall}).
+     */
+    public void reconcileStaleInstall() {
+        ApkInstaller.reconcileStaleInstall(host.context());
     }
+
+
 
     /**
      * Deletes leftover APK temp files from a previous process that died without
@@ -474,18 +675,24 @@ public final class InstallFlow {
     public void purgeOrphanedApks() {
         File[] files = host.cacheDir().listFiles();
         if (files == null) return;
-        StagedPackage.State staged = stagedPackage.get();
+        Set<File> referenced = new HashSet<>();
+        for (StagedPackage.State state : stagedPackage.all()) {
+            if (state.apk != null) referenced.add(state.apk);
+        }
+        for (Resumable r : resumables.values()) referenced.add(r.partial);
         for (File file : files) {
-            String name = file.getName();
-            if (!name.startsWith(ApkDownloader.TEMP_PREFIX) || !name.endsWith(".apk")) continue;
-            if (staged.apk != null && staged.apk.equals(file)) continue;
+            if (!file.getName().startsWith(ApkDownloader.TEMP_PREFIX)) continue;
+            if (referenced.contains(file)) continue;
             file.delete();
         }
     }
 
-    /** Tearing down with the activity: stop an in-flight transfer and drop the staged APK. */
+    /**
+     * Closing the app stops an in-flight transfer but keeps the partial file and the verified
+     * APK on disk, so they can be used after a restart (see {@link #restorePersistedDownload}).
+     */
     public void destroy() {
-        cancelForNavigation();
-        stagedPackage.clear();
+        keepPartialOnStop = true;
+        stopTransfer(null);
     }
 }

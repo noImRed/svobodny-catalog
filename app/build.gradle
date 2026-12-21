@@ -2,6 +2,11 @@ plugins {
     id 'com.android.application'
 }
 
+// Version can be overridden from the command line (CI derives it from the release tag):
+//   ./gradlew assembleRelease -PappVersionName=1.0.1 -PappVersionCode=10001
+def versionNameOverride = project.findProperty('appVersionName')
+def versionCodeOverride = project.findProperty('appVersionCode')
+
 android {
     namespace 'ru.svobodny.catalog'
     compileSdk 35
@@ -10,12 +15,35 @@ android {
         applicationId 'ru.svobodny.catalog'
         minSdk 24
         targetSdk 35
-        versionCode 1
-        versionName '1.0.0'
+        versionCode versionCodeOverride ? versionCodeOverride.toInteger() : 10100
+        versionName versionNameOverride ?: '1.1.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
     }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    lint {
+        abortOnError true
+        checkReleaseBuilds false
+    }
+
+    testOptions {
+        unitTests.returnDefaultValues = false
+    }
+}
+
+dependencies {
+    // Test-only: the runtime app has no third-party dependencies.
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
 }

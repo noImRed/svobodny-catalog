@@ -1,9 +1,11 @@
 package ru.svobodny.catalog.util;
 
+import java.io.UnsupportedEncodingException;
 import java.net.URI;
-import java.util.Locale;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 
-/** Fixed endpoints and host allow-lists for the RuStore APIs. */
+/** Fixed endpoints, host allow-lists and URL encoding for the RuStore APIs. */
 public final class Urls {
     private Urls() { }
 
@@ -25,25 +27,43 @@ public final class Urls {
 
     /** True for an https URL on the API hosts only (JSON traffic). */
     public static boolean isAllowedApiUrl(String url) {
+        return isHttpsOnHosts(url, ALLOWED_HOST_MAIN, ALLOWED_HOST_BACK);
+    }
+
+    /** True for an https URL on the CDN static hosts (icons and APK files). */
+    public static boolean isAllowedStaticUrl(String url) {
+        return isHttpsOnHosts(url, ALLOWED_STATIC_HOST_MAIN, ALLOWED_STATIC_HOST_BACK);
+    }
+
+    private static boolean isHttpsOnHosts(String url, String... hosts) {
         try {
             URI uri = new URI(url);
             String host = uri.getHost();
-            return "https".equalsIgnoreCase(uri.getScheme()) && host != null && uri.getUserInfo() == null
-                    && (ALLOWED_HOST_MAIN.equalsIgnoreCase(host) || ALLOWED_HOST_BACK.equalsIgnoreCase(host));
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || host == null || uri.getUserInfo() != null) return false;
+            for (String allowed : hosts) {
+                if (allowed.equalsIgnoreCase(host)) return true;
+            }
+            return false;
         } catch (Exception ignored) {
             return false;
         }
     }
 
-    /** True for an https URL on the CDN static hosts (icons and APK files). */
-    public static boolean isAllowedStaticUrl(String url) {
+    /** Encodes a value for a URL path segment: spaces become %20, never '+'. */
+    public static String encodePathSegment(String value) {
+        return encode(value).replace("+", "%20");
+    }
+
+    /** Encodes a value for a query-string parameter; a literal + is sent as %2B. */
+    public static String encodeQueryValue(String value) {
+        return encode(value).replace("+", "%20");
+    }
+
+    private static String encode(String value) {
         try {
-            URI uri = new URI(url);
-            String host = uri.getHost();
-            return "https".equalsIgnoreCase(uri.getScheme()) && host != null && uri.getUserInfo() == null
-                    && (ALLOWED_STATIC_HOST_MAIN.equalsIgnoreCase(host) || ALLOWED_STATIC_HOST_BACK.equalsIgnoreCase(host));
-        } catch (Exception ignored) {
-            return false;
+            return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+        } catch (UnsupportedEncodingException e) {
+            throw new IllegalStateException(e);
         }
     }
 }

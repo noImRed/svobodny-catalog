@@ -10,6 +10,10 @@ opencode.json
 
 # Research materials (not part of the published app)
 reverse-api/
+reverse-api.zip
+
+# Local source/release archives
+svobodny-catalog-*.zip
 
 # Build output and Gradle caches
 .gradle/

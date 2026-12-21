@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.TreeMap;
 
 import ru.svobodny.catalog.util.FormatUtils;
+import ru.svobodny.catalog.util.JsonUtils;
 
 /** App metadata mapped from the search, details and showcase API shapes. */
 public final class AppInfo {
@@ -57,6 +58,8 @@ public final class AppInfo {
     public List<AppInfo> developerApps = new ArrayList<>();
     /** Counts indexed by star rating minus one (1–5 stars). */
     public final long[] ratingCounts = new long[5];
+    /** Set once the optional card blocks have been requested (see DetailsRepository.loadExtras). */
+    public volatile boolean extrasStarted;
     public long allRatingsCount;
 
     /** Parses the search endpoint item ({@code /applicationData/apps}). */
@@ -74,7 +77,7 @@ public final class AppInfo {
         app.votes = j.optLong("totalRatings", 0);
         app.fileSize = j.optLong("fileSize", 0);
         app.downloadsText = j.optString("roundedDownloadsText", "");
-        app.signatures = stringList(j.optJSONArray("signatures"));
+        app.signatures = JsonUtils.stringList(j.optJSONArray("signatures"), true);
         return app;
     }
 
@@ -99,7 +102,7 @@ public final class AppInfo {
         app.versionNameAvailable = !app.version.trim().isEmpty();
         if (app.version.isEmpty() && j.has("versionCode")) app.version = String.valueOf(j.optLong("versionCode"));
         app.fileSize = j.optLong("fileSize", 0);
-        app.signatures = stringList(j.optJSONArray("signatures"));
+        app.signatures = JsonUtils.stringList(j.optJSONArray("signatures"), true);
         app.age = j.optString("ageLegal", "");
         app.screenshots = screenshotUrls(j.optJSONArray("screenshots"), "url", "ordinal");
         return app;
@@ -110,50 +113,50 @@ public final class AppInfo {
         AppInfo app = new AppInfo();
         if (j == null) return app;
         app.appId = j.optLong("appId", 0);
-        app.packageName = text(j, "packageName", "");
-        app.name = text(j, "appName", "Приложение");
-        app.version = text(j, "versionName", "");
+        app.packageName = JsonUtils.text(j, "packageName", "");
+        app.name = JsonUtils.text(j, "appName", "Приложение");
+        app.version = JsonUtils.text(j, "versionName", "");
         app.versionNameAvailable = !app.version.isEmpty();
         app.versionCode = j.optLong("versionCode", 0);
         app.versionId = j.optLong("versionId", 0);
-        app.description = text(j, "shortDescription", "");
-        app.fullDescription = text(j, "fullDescription", "");
-        app.whatsNew = text(j, "whatsNew", "");
-        app.icon = text(j, "iconUrl", "");
-        app.type = text(j, "appType", "");
+        app.description = JsonUtils.text(j, "shortDescription", "");
+        app.fullDescription = JsonUtils.text(j, "fullDescription", "");
+        app.whatsNew = JsonUtils.text(j, "whatsNew", "");
+        app.icon = JsonUtils.text(j, "iconUrl", "");
+        app.type = JsonUtils.text(j, "appType", "");
         app.price = j.optDouble("price", 0);
         JSONObject rating = j.optJSONObject("rating");
         app.rating = rating == null ? 0 : rating.optDouble("average", 0);
         app.votes = rating == null ? 0 : rating.optLong("votes", 0);
-        app.developer = text(j, "companyName", "");
+        app.developer = JsonUtils.text(j, "companyName", "");
         app.fileSize = j.optLong("fileSize", 0);
-        app.signatures = stringList(j.optJSONArray("signatures"));
+        app.signatures = JsonUtils.stringList(j.optJSONArray("signatures"), true);
         JSONObject age = j.optJSONObject("ageRestriction");
-        app.age = age == null ? text(j, "ageLegal", "") : text(age, "category", text(j, "ageLegal", ""));
-        app.ageDescription = age == null ? "" : text(age, "description", "");
-        app.downloadsText = text(j, "roundedDownloadsText", "");
+        app.age = age == null ? JsonUtils.text(j, "ageLegal", "") : JsonUtils.text(age, "category", JsonUtils.text(j, "ageLegal", ""));
+        app.ageDescription = age == null ? "" : JsonUtils.text(age, "description", "");
+        app.downloadsText = JsonUtils.text(j, "roundedDownloadsText", "");
         if (app.downloadsText.isEmpty() && j.optLong("downloads", 0) > 0) {
             app.downloadsText = FormatUtils.votes(j.optLong("downloads", 0));
         }
-        app.updatedAt = text(j, "appVerUpdatedAt", "");
-        app.publishedAt = text(j, "firstPublishedAt", "");
+        app.updatedAt = JsonUtils.text(j, "appVerUpdatedAt", "");
+        app.publishedAt = JsonUtils.text(j, "firstPublishedAt", "");
         app.minSdkVersion = j.optInt("minSdkVersion", 0);
         app.targetSdkVersion = j.optInt("targetSdkVersion", 0);
         app.maxSdkVersion = j.optInt("maxSdkVersion", 0);
-        app.minAndroidVersion = text(j, "minAndroidVersion", "");
-        app.versionType = text(j, "versionType", "");
-        app.publicCompanyId = text(j, "publicCompanyId", "");
-        app.banner = text(j, "banner", "");
+        app.minAndroidVersion = JsonUtils.text(j, "minAndroidVersion", "");
+        app.versionType = JsonUtils.text(j, "versionType", "");
+        app.publicCompanyId = JsonUtils.text(j, "publicCompanyId", "");
+        app.banner = JsonUtils.text(j, "banner", "");
         app.videoUrl = mediaUrl(j.opt("video"));
         app.backgroundVideoUrl = mediaUrl(j.opt("backgroundVideo"));
         app.adaptedToTablets = j.optBoolean("adaptedToTablets", false);
         JSONObject contacts = j.optJSONObject("developerContacts");
         if (contacts != null) {
-            app.developerEmail = text(contacts, "email", "");
-        app.developerWebsite = text(contacts, "website", "");
+            app.developerEmail = JsonUtils.text(contacts, "email", "");
+            app.developerWebsite = JsonUtils.text(contacts, "website", "");
         }
-        app.seoTags = labelList(j.optJSONArray("seoTags"));
-        app.privacyCategories = labelList(j.optJSONArray("privacyDataCategories"));
+        app.seoTags = JsonUtils.labelList(j.optJSONArray("seoTags"));
+        app.privacyCategories = JsonUtils.labelList(j.optJSONArray("privacyDataCategories"));
         app.screenshots = screenshotUrls(j.optJSONArray("fileUrls"), "fileUrl", "ordinal");
         return app;
     }
@@ -200,39 +203,8 @@ public final class AppInfo {
         app.price = j.optDouble("price", 0);
         app.type = j.optString("appType", "");
         app.downloadsText = j.optString("roundedDownloadsText", "");
-        app.signatures = stringList(j.optJSONArray("signatures"));
+        app.signatures = JsonUtils.stringList(j.optJSONArray("signatures"), true);
         return app;
-    }
-
-    /** Like {@link JSONObject#optString}, but a JSON null (or missing key) yields the fallback, not "null". */
-    private static String text(JSONObject j, String key, String fallback) {
-        if (j.isNull(key)) return fallback;
-        String value = j.optString(key, fallback).trim();
-        return value.equals("null") ? fallback : value;
-    }
-
-    private static List<String> stringList(JSONArray array) {
-        List<String> values = new ArrayList<>();
-        if (array != null) {
-            for (int i = 0; i < array.length(); i++) {
-                String value = array.optString(i, "").trim().toLowerCase(java.util.Locale.ROOT);
-                if (!value.isEmpty()) values.add(value);
-            }
-        }
-        return values;
-    }
-
-    /** Human-readable {@code label} of every object in the array (seoTags, privacyDataCategories). */
-    private static List<String> labelList(JSONArray array) {
-        List<String> values = new ArrayList<>();
-        if (array != null) {
-            for (int i = 0; i < array.length(); i++) {
-                JSONObject item = array.optJSONObject(i);
-                String label = item == null ? "" : item.optString("label", "").trim();
-                if (!label.isEmpty()) values.add(label);
-            }
-        }
-        return values;
     }
 
     /** Screenshot URLs sorted by ordinal from a fileUrls/screenshots-style array. */

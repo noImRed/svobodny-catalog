@@ -18,6 +18,7 @@ import android.widget.Toast;
 
 import java.io.File;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -36,20 +37,40 @@ import ru.svobodny.catalog.ui.DetailPanel;
 import ru.svobodny.catalog.ui.Screens;
 import ru.svobodny.catalog.ui.UiFactory;
 import ru.svobodny.catalog.util.FormatUtils;
+import ru.svobodny.catalog.util.PackageUtils;
 import ru.svobodny.catalog.util.SignatureUtils;
+import ru.svobodny.catalog.util.TtlCache;
 
 /**
  * A small, user-driven, ad-free RuStore catalogue client.
- * The activity is a thin coordinator: it owns the thread pool, the lifecycle,
- * the install-result receiver and the permission dialogs. All view building
- * lives in {@link Screens}, the network in {@link RuStoreClient} + the
+ * The activity is a thin coordinator: it owns the thread pools, the lifecycle,
+ * the install-result receiver, the permission dialogs and the short-lived caches.
+ * View building lives in {@link Screens}, the network in {@link RuStoreClient} and the
  * repositories, and the download/verify/install pipeline in {@link InstallFlow}.
  */
 public class MainActivity extends Activity implements Screens.Host, InstallFlow.Host {
+    private static final long CATALOG_TTL_MS = 10 * 60_000L;
+    private static final long SEARCH_TTL_MS = 5 * 60_000L;
+    private static final long DETAILS_TTL_MS = 10 * 60_000L;
+    private static final String CATALOG_KEY = "catalog";
+
+    /** Catalogue data kept for {@link #CATALOG_TTL_MS}. */
+    private static final class CatalogSnapshot {
+        final Map<String, AppInfo> apps;
+        final List<Shelf> shelves;
+
+        CatalogSnapshot(Map<String, AppInfo> apps, List<Shelf> shelves) {
+            this.apps = apps;
+            this.shelves = shelves;
+        }
+    }
+
+    /** API requests: catalog, search, details. Images have their own pool. */
     private final ExecutorService network = Executors.newFixedThreadPool(3);
+    private final ExecutorService images = Executors.newFixedThreadPool(2);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final RuStoreClient client = new RuStoreClient();
-    private final UiFactory ui = new UiFactory(this, network);
+    private final UiFactory ui = new UiFactory(this, images);
     private final Screens screens = new Screens(this, ui, this);
     private final InstallFlow installFlow;
     private final CatalogRepository catalogRepository;
@@ -57,15 +78,25 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
     private final DetailsRepository detailsRepository;
     private UpdatesRepository updatesRepository;
 
+    private final TtlCache<String, CatalogSnapshot> catalogCache = new TtlCache<>(1, CATALOG_TTL_MS);
+    private final TtlCache<String, List<AppInfo>> searchCache = new TtlCache<>(10, SEARCH_TTL_MS);
+    private final TtlCache<String, AppInfo> detailsCache = new TtlCache<>(20, DETAILS_TTL_MS);
+
     private volatile int requestToken = 0;
     private boolean installResultReceiverRegistered;
     private DetailPanel detailPanel;
-    /** The card currently shown on the details screen (main thread only). */
-    private AppInfo currentDetails;
+    /** The card currently shown on the details screen; cleared when leaving it. */
+    private volatile AppInfo currentDetails;
     /** Update context carried through the install-permission round-trip. */
     private InstallFlow.UpdateState pendingUpdateState;
     /** Set between launching the system uninstaller and returning to the activity. */
     private boolean uninstallInProgress;
+    /** Where the open card was reached from: "catalog", "search" or "updates". */
+    private String detailsOrigin = "catalog";
+    /** Last query that was actually sent; its results are kept for returning to them. */
+    private String lastSearchQuery = "";
+    /** Set when the app left the foreground while a download was running. */
+    private boolean cardNeedsRefresh;
 
     private final BroadcastReceiver installResultReceiver = new BroadcastReceiver() {
         @Override
@@ -87,7 +118,9 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
     public void onCreate(Bundle state) {
         super.onCreate(state);
         updatesRepository = new UpdatesRepository(client, getPackageManager());
+        installFlow.restorePersistedDownload();
         installFlow.purgeOrphanedApks();
+        installFlow.reconcileStaleInstall();
         screens.buildShell();
         showCatalog();
     }
@@ -105,14 +138,74 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
     }
 
     @Override
+    public void goBack() {
+        if ("details".equals(screens.currentPage())) returnFromDetails();
+        else showCatalog();
+    }
+
+    private void returnFromDetails() {
+        if ("search".equals(detailsOrigin)) {
+            List<AppInfo> cached = searchCache.get(searchKey(lastSearchQuery));
+            if (cached != null && !lastSearchQuery.isEmpty()) {
+                showSearchResults(cached);
+            } else {
+                openSearch();
+            }
+            return;
+        }
+        if ("updates".equals(detailsOrigin)) {
+            showUpdates();
+            return;
+        }
+        showCatalog();
+    }
+
+    private void showSearchResults(List<AppInfo> apps) {
+        installFlow.cancelForNavigation();
+        currentDetails = null;
+        ++requestToken;
+        screens.setCurrentPage("search");
+        screens.renderSearch(lastSearchQuery, apps);
+    }
+
+    private static String searchKey(String query) {
+        return query.toLowerCase(Locale.ROOT);
+    }
+
+    @Override
+    public void refreshCatalog() {
+        catalogCache.clear();
+        showCatalog();
+    }
+
+    @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
         String page = screens.currentPage();
+        if ("details".equals(page)) {
+            returnFromDetails();
+            return;
+        }
         if (!"catalog".equals(page)) {
             showCatalog();
             return;
         }
         super.onBackPressed();
+    }
+
+    @Override
+    public void openSearch() {
+        installFlow.cancelForNavigation();
+        currentDetails = null;
+        ++requestToken;
+        List<AppInfo> cached = lastSearchQuery.isEmpty() ? null : searchCache.get(searchKey(lastSearchQuery));
+        screens.setCurrentPage("search");
+        // Same text as the last search that was sent: show its results again without a request.
+        if (cached != null && lastSearchQuery.equals(screens.searchQuery())) {
+            screens.renderSearch(lastSearchQuery, cached);
+        } else {
+            screens.renderSearchForm();
+        }
     }
 
     @Override
@@ -131,8 +224,14 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
 
     @Override
     public void installButtonPressed(AppInfo app) {
-        if (installFlow.hasStagedPackage(app)) installFlow.installStagedApk(detailPanel);
-        else confirmDownload(app);
+        if (installFlow.hasStagedPackage(app)) {
+            installFlow.installStagedApk(detailPanel);
+        } else if (installFlow.hasResumable(app)) {
+            // Continue the kept partial file: the user already confirmed this download.
+            installFlow.beginDownload(app, detailPanel, updateStateFor(app));
+        } else {
+            confirmDownload(app);
+        }
     }
 
     @Override
@@ -141,13 +240,13 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
             Toast.makeText(this, "Сначала отмените загрузку", Toast.LENGTH_SHORT).show();
             return;
         }
+        // Never offer to remove the catalogue itself (the card also hides the button).
+        if (app.packageName.equals(getPackageName())) return;
         new AlertDialog.Builder(this)
                 .setTitle("Удалить " + app.name + "?")
                 .setMessage("Удаление выполнит Android. Данные приложения будут удалены вместе с ним.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Удалить", (dialog, which) -> {
-                    // Never offer to remove the catalogue itself.
-                    if (app.packageName.equals(getPackageName())) return;
                     try {
                         uninstallInProgress = true;
                         PackageUninstaller.uninstall(this, app.packageName);
@@ -166,12 +265,19 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
 
     private void showCatalog() {
         installFlow.cancelForNavigation();
+        currentDetails = null;
         screens.setCurrentPage("catalog");
         int token = ++requestToken;
+        CatalogSnapshot cached = catalogCache.get(CATALOG_KEY);
+        if (cached != null) {
+            screens.renderCatalog(cached.shelves, cached.apps);
+            return;
+        }
         screens.showProgress("Загружаем каталог по запросу…");
         network.execute(() -> catalogRepository.load(new CatalogRepository.Listener() {
             @Override
             public void onSuccess(Map<String, AppInfo> apps, List<Shelf> shelves) {
+                catalogCache.put(CATALOG_KEY, new CatalogSnapshot(apps, shelves));
                 main.post(() -> {
                     if (token == requestToken && "catalog".equals(screens.currentPage())) screens.renderCatalog(shelves, apps);
                 });
@@ -191,13 +297,22 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
             return;
         }
         installFlow.cancelForNavigation();
+        currentDetails = null;
+        lastSearchQuery = query;
         screens.setCurrentPage("search");
         screens.dismissSearchKeyboard();
         int token = ++requestToken;
+        String cacheKey = query.toLowerCase(Locale.ROOT);
+        List<AppInfo> cached = searchCache.get(cacheKey);
+        if (cached != null) {
+            screens.renderSearch(query, cached);
+            return;
+        }
         screens.showProgress("Ищем «" + query + "»…");
         network.execute(() -> searchRepository.search(query, new SearchRepository.Listener() {
             @Override
             public void onSuccess(List<AppInfo> apps) {
+                searchCache.put(cacheKey, apps);
                 main.post(() -> {
                     if (token == requestToken && "search".equals(screens.currentPage())) screens.renderSearch(query, apps);
                 });
@@ -212,6 +327,7 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
 
     private void showUpdates() {
         installFlow.cancelForNavigation();
+        currentDetails = null;
         screens.setCurrentPage("updates");
         int token = ++requestToken;
         screens.showProgress("Проверяем установленные приложения…");
@@ -227,27 +343,70 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
         });
     }
 
+    /**
+     * Opens a card. The main card comes from one request; the optional blocks (history,
+     * reviews, ratings, developer apps) are filled in afterwards and the screen is refreshed
+     * as they arrive. A card opened earlier is shown from the cache without any request.
+     */
     private void showDetails(AppInfo summary) {
         installFlow.cancelForNavigation();
-        installFlow.maybeDiscardStagedForOtherPackage(summary.packageName);
         int token = ++requestToken;
+        currentDetails = null; // the card being left must not be redrawn over the progress screen
+        if (!"details".equals(screens.currentPage())) detailsOrigin = screens.currentPage();
         screens.setCurrentPage("details");
+        AppInfo cached = detailsCache.get(summary.packageName);
+        if (cached != null) {
+            showCard(cached);
+            startExtras(cached);
+            return;
+        }
         screens.showProgress("Открываем карточку…");
         network.execute(() -> {
             try {
-                AppInfo details = detailsRepository.load(summary.packageName, summary);
+                AppInfo card = detailsRepository.loadCard(summary.packageName, summary);
+                detailsCache.put(summary.packageName, card);
                 main.post(() -> {
                     if (token == requestToken && "details".equals(screens.currentPage())) {
-                        currentDetails = details;
-                        detailPanel = screens.renderDetails(details, installFlow.hasStagedPackage(details));
-                        installFlow.setPendingInstall(details);
-                        installFlow.applyInstallResult(detailPanel);
+                        showCard(card);
+                        startExtras(card);
                     }
                 });
             } catch (Exception e) {
                 postError(token, "Не удалось открыть карточку", e, () -> showDetails(summary));
             }
         });
+    }
+
+    /** Renders the card on the main thread. */
+    private void showCard(AppInfo app) {
+        String notice = installFlow.discardStaleFor(app);
+        if (notice != null) Toast.makeText(this, notice, Toast.LENGTH_LONG).show();
+        currentDetails = app;
+        detailPanel = screens.renderDetails(app, installFlow.hasStagedPackage(app));
+        installFlow.setPendingInstall(app);
+        installFlow.applyInstallResult(detailPanel);
+        installFlow.applyDownloadState(detailPanel, app);
+    }
+
+    /** Loads the optional blocks of a card once; stops when the card is no longer shown. */
+    private void startExtras(AppInfo app) {
+        if (app.extrasStarted) return;
+        app.extrasStarted = true;
+        network.execute(() -> {
+            boolean complete = detailsRepository.loadExtras(app,
+                    () -> app == currentDetails,
+                    () -> main.post(() -> refreshCardIfShown(app)));
+            if (!complete) app.extrasStarted = false; // resume the next time the card is opened
+        });
+    }
+
+    /**
+     * Shows a newly loaded optional block on the card that is already on screen.
+     */
+    private void refreshCardIfShown(AppInfo app) {
+        if (app != currentDetails || !"details".equals(screens.currentPage())) return;
+        // Only the arrived block is filled in; the card, its images and the download panel stay as they are.
+        screens.refreshExtras(app);
     }
 
     private void postError(int token, String message, Exception error, Runnable retry) {
@@ -289,10 +448,8 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
                     pendingUpdateState = update;
                     if (modernInstallAllowed() || legacyInstallAllowed()) {
                         installFlow.beginDownload(app, detailPanel, pendingUpdateState);
-                    } else if (Build.VERSION.SDK_INT >= 26) {
-                        requestInstallPermission();
                     } else {
-                        requestLegacyInstallPermission();
+                        requestInstallPermissionForThisDevice();
                     }
                 })
                 .show();
@@ -304,19 +461,16 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
      * detect a signature conflict locally and are not sent to the API.
      */
     private InstallFlow.UpdateState updateStateFor(AppInfo app) {
-        PackageInfo installed = installedPackage(app.packageName);
+        PackageInfo installed = PackageUtils.installedPackage(getPackageManager(), app.packageName);
         if (installed == null) return null;
-        long installedCode = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
-        return new InstallFlow.UpdateState(installedCode,
+        return new InstallFlow.UpdateState(PackageUtils.versionCodeOf(installed),
                 SignatureUtils.installedPackageSignatures(this, app.packageName));
     }
 
-    private PackageInfo installedPackage(String packageName) {
-        try {
-            return getPackageManager().getPackageInfo(packageName, 0);
-        } catch (Exception e) {
-            return null;
-        }
+    /** Android 8+ asks per app; older versions use the global "unknown sources" switch. */
+    private void requestInstallPermissionForThisDevice() {
+        if (Build.VERSION.SDK_INT >= 26) requestInstallPermission();
+        else requestLegacyInstallPermission();
     }
 
     @SuppressLint("InlinedApi")
@@ -419,6 +573,24 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
     public void setCurrentPage(String page) { screens.setCurrentPage(page); }
 
     @Override
+    public void onDownloadSettled() {
+        if (currentDetails == null || !"details".equals(screens.currentPage())) return;
+        detailPanel = screens.refreshDetails(currentDetails, installFlow.hasStagedPackage(currentDetails));
+        installFlow.applyInstallResult(detailPanel);
+        installFlow.applyDownloadState(detailPanel, currentDetails);
+    }
+
+    @Override
+    public void onInstallFailed(AppInfo app) {
+        // Rebuild from the package manager and the staged state: the buttons match what is real.
+        if (currentDetails != null && currentDetails.packageName.equals(app.packageName)
+                && "details".equals(screens.currentPage())) {
+            detailPanel = screens.refreshDetails(currentDetails, false);
+            installFlow.applyDownloadState(detailPanel, currentDetails);
+        }
+    }
+
+    @Override
     public void onInstallCompleted(AppInfo app) {
         pendingUpdateState = null;
         // The package manager already knows the new version: redraw from it, no network needed.
@@ -452,10 +624,16 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
             uninstallInProgress = false;
             // Back from the system uninstaller: the card is still open, only its state changed.
             if (currentDetails != null && "details".equals(screens.currentPage())) {
-                detailPanel = screens.renderDetails(currentDetails, installFlow.hasStagedPackage(currentDetails));
+                detailPanel = screens.refreshDetails(currentDetails, installFlow.hasStagedPackage(currentDetails));
             }
         }
+        if (cardNeedsRefresh) {
+            cardNeedsRefresh = false;
+            // The card was drawn before the app left the screen: redraw it from the real state.
+            if (!installFlow.isDownloadRunning()) onDownloadSettled();
+        }
         installFlow.applyInstallResult(detailPanel);
+        installFlow.applyDownloadState(detailPanel, currentDetails);
         if (installFlow.isInstallSettingsOpen()) {
             installFlow.setInstallSettingsOpen(false);
             if (modernInstallAllowed() || legacyInstallAllowed()) {
@@ -475,6 +653,7 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
         client.cancelActiveRequests();
         ui.cancelActiveRequests();
         network.shutdownNow();
+        images.shutdownNow();
         super.onDestroy();
     }
 
@@ -482,6 +661,7 @@ public class MainActivity extends Activity implements Screens.Host, InstallFlow.
     protected void onStop() {
         // Leaving the app stops an unfinished explicit APK transfer; there are no background downloads.
         ui.setActivityVisible(false);
+        if (installFlow.isDownloadRunning()) cardNeedsRefresh = true;
         installFlow.cancelForNavigation();
         client.cancelActiveRequests();
         if (installResultReceiverRegistered) {

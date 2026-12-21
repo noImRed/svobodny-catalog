@@ -1,0 +1,58 @@
+{
+  "name": "details-vk",
+  "dateStartedUtc": "2026-12-05T17:52:08.909271+00:00",
+  "dateFinishedUtc": "2026-12-05T17:52:09.617640+00:00",
+  "egress": "34.82.29.149",
+  "egressNote": "tested from US/GCP us-west1 egress",
+  "method": "GET",
+  "url": "https://backapi-m.rustore.ru/applicationData/overallInfo/com.vkontakte.android",
+  "requestHeaders": {
+    "ruStoreVerCode": "1114003"
+  },
+  "requestBodyUtf8": null,
+  "status": 200,
+  "responseHeaders": {
+    "Server": "kittenx",
+    "Date": "Sat, 05 Dec 2026 17:52:09 GMT",
+    "Content-Type": "application/json",
+    "Content-Length": "15248",
+    "Connection": "close",
+    "Vary": "Accept-Encoding",
+    "x-traceresponse": "00-388973f8729e0104ec2fcc733b7c1d0a-9b53bc3b3ea0e60e-00",
+    "x-request-id": "088436f4-a3c6-4eca-9d33-e9d74475ba77",
+    "vary": "Origin,Access-Control-Request-Method,Access-Control-Request-Headers",
+    "content-disposition": "inline;filename=f.txt",
+    "x-content-type-options": "nosniff",
+    "x-xss-protection": "0",
+    "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+    "pragma": "no-cache",
+    "expires": "0",
+    "x-frame-options": "DENY",
+    "content-security-policy": "script-src 'self'; object-src 'none'; base-uri 'self'"
+  },
+  "responseBodyBytes": 15248,
+  "responseBodyFile": "response.body",
+  "firstAttempt": {
+    "status": 200,
+    "headers": {
+      "Server": "kittenx",
+      "Date": "Sat, 05 Dec 2026 17:52:09 GMT",
+      "Content-Type": "application/json",
+      "Content-Length": "15248",
+      "Connection": "close",
+      "Vary": "Accept-Encoding",
+      "x-traceresponse": "00-388973f8729e0104ec2fcc733b7c1d0a-9b53bc3b3ea0e60e-00",
+      "x-request-id": "088436f4-a3c6-4eca-9d33-e9d74475ba77",
+      "vary": "Origin,Access-Control-Request-Method,Access-Control-Request-Headers",
+      "content-disposition": "inline;filename=f.txt",
+      "x-content-type-options": "nosniff",
+      "x-xss-protection": "0",
+      "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+      "pragma": "no-cache",
+      "expires": "0",
+      "x-frame-options": "DENY",
+      "content-security-policy": "script-src 'self'; object-src 'none'; base-uri 'self'"
+    },
+    "bodyBytes": 15248
+  }
+}

@@ -3,8 +3,6 @@ package ru.svobodny.catalog.app;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,7 +27,7 @@ public final class SearchRepository {
     public void search(String query, Listener listener) {
         try {
             String url = Urls.BACK + "/applicationData/apps?pageNumber=0&pageSize=30&query="
-                    + URLEncoder.encode(query, StandardCharsets.UTF_8.name()) + "&ignoreSpellchecker=false";
+                    + Urls.encodeQueryValue(query) + "&ignoreSpellchecker=false";
             JSONObject response = (JSONObject) client.request("GET", url, null);
             JSONObject result = response.optJSONObject("body");
             if (result == null) throw new IOException("RuStore не вернул результаты поиска");

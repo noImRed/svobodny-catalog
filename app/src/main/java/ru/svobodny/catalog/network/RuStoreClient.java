@@ -1,5 +1,7 @@
 package ru.svobodny.catalog.network;
 
+import android.util.Log;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -18,9 +20,15 @@ import ru.svobodny.catalog.util.Urls;
 
 /**
  * Small JSON-over-HTTPS client for the RuStore API hosts.
- * Tracks its connections so the caller can interrupt them (cancellation or teardown).
+ * Tracks its connections so the caller can interrupt them (cancellation or teardown),
+ * serializes public GET requests with a one-second idle gap (§15.4) and honours
+ * the global pause after 429/503 answers.
  */
 public final class RuStoreClient {
+    private static final String TAG = "SvobodnyCatalog";
+    /** Largest accepted JSON body; bigger answers are rejected rather than truncated. */
+    static final int MAX_BODY_BYTES = 6_000_000;
+
     /** Cancellation probe for download jobs tied to a request. */
     public interface CancelCheck {
         boolean isCancelled(int job);
@@ -28,6 +36,7 @@ public final class RuStoreClient {
 
     private final Set<HttpURLConnection> activeConnections = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final Object publicGetLock = new Object();
+    private final RateLimitGate rateLimit = new RateLimitGate();
     private long lastPublicGetCompletedAt;
     private boolean publicGetInFlight;
     /** The connection of the currently running download request, if any. */
@@ -48,9 +57,11 @@ public final class RuStoreClient {
      */
     public Object request(String method, String url, JSONObject json, int job, CancelCheck cancel) throws Exception {
         if (!Urls.isAllowedApiUrl(url)) throw new IOException("Запрос направлен на неожиданный сервер");
+        rateLimit.checkAllowed();
         boolean publicGet = "GET".equalsIgnoreCase(method);
         if (publicGet) awaitPublicGetSlot();
         HttpURLConnection connection = null;
+        boolean complete = false;
         try {
             connection = (HttpURLConnection) new URL(url).openConnection();
             if (job >= 0) activeRequestConnection = connection;
@@ -70,19 +81,32 @@ public final class RuStoreClient {
             }
             int status = connection.getResponseCode();
             if (job >= 0 && cancel.isCancelled(job)) throw new DownloadCancelledException();
+            if (status == 429 || status == 503) {
+                long pause = rateLimit.onLimited();
+                Log.w(TAG, "RuStore limited the request (HTTP " + status + "), pausing for " + pause + " s");
+                throw new RateLimitGate.RateLimitedException(pause);
+            }
             InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-            if (stream == null) throw new IllegalStateException("HTTP " + status);
+            if (stream == null) throw new IOException("HTTP " + status);
+            String text;
             try (InputStream in = stream; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buffer = new byte[8192];
                 int n;
-                while ((n = in.read(buffer)) != -1 && out.size() < 6_000_000) out.write(buffer, 0, n);
-                String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
-                if (status < 200 || status >= 300) throw new IllegalStateException("HTTP " + status + " " + text.substring(0, Math.min(140, text.length())));
-                return new org.json.JSONTokener(text).nextValue();
+                while ((n = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, n);
+                    if (out.size() > MAX_BODY_BYTES) throw new IOException("Ответ RuStore слишком большой");
+                }
+                text = new String(out.toByteArray(), StandardCharsets.UTF_8);
             }
+            if (status < 200 || status >= 300) throw new IOException(describeHttpError(status, text));
+            rateLimit.onSuccess();
+            Object parsed = new org.json.JSONTokener(text).nextValue();
+            complete = true;
+            return parsed;
         } finally {
+            // A fully read response keeps its connection for reuse; anything else is torn down.
+            if (connection != null && !complete) connection.disconnect();
             if (connection != null) {
-                connection.disconnect();
                 activeConnections.remove(connection);
                 if (job >= 0 && activeRequestConnection == connection) activeRequestConnection = null;
             }
@@ -94,6 +118,13 @@ public final class RuStoreClient {
                 }
             }
         }
+    }
+
+    /** Short, user-safe description of an error answer; HTML error pages are not shown. */
+    static String describeHttpError(int status, String body) {
+        String trimmed = body == null ? "" : body.trim();
+        boolean json = trimmed.startsWith("{") || trimmed.startsWith("[");
+        return "HTTP " + status + (json ? " " + trimmed.substring(0, Math.min(140, trimmed.length())) : "");
     }
 
     /** v2.2 §15.4 recommends one public GET at a time with at least 1 s idle. */

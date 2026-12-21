@@ -1,25 +1,31 @@
 package ru.svobodny.catalog.app;
 
+import android.util.Log;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
+import java.util.function.BooleanSupplier;
 
 import ru.svobodny.catalog.data.AppInfo;
 import ru.svobodny.catalog.data.AppVersion;
 import ru.svobodny.catalog.network.RuStoreClient;
+import ru.svobodny.catalog.util.JsonUtils;
 import ru.svobodny.catalog.util.Urls;
 
 /**
- * Loads the full app card from {@code GET /applicationData/overallInfo/{packageName}}
- * (the richest card endpoint, reverse-api v2.2 §4.1) plus the release-note history
- * from {@code GET /applicationData/allAppVersionWhatsNew/{appId}} (§8). Falls back to
- * the batch {@code POST /v2/showcase/store-app} card when overallInfo is unavailable.
+ * Loads the app card in two steps so the screen can show up quickly:
+ * <ol>
+ *   <li>{@link #loadCard} — one request, {@code GET /applicationData/overallInfo/{packageName}}
+ *       (reverse-api v2.2 §4.1), with the batch card as a fallback;</li>
+ *   <li>{@link #loadExtras} — release notes, review summary, rating breakdown and other
+ *       apps of the developer, each optional and reported as soon as it arrives.</li>
+ * </ol>
  */
 public final class DetailsRepository {
+    private static final String TAG = "SvobodnyCatalog";
     /** Upper bound of rendered history entries; the endpoint returns the full list. */
     private static final int MAX_HISTORY = 10;
 
@@ -29,21 +35,18 @@ public final class DetailsRepository {
         this.client = client;
     }
 
-    /** Returns the full card for the package, or the given summary when the API has no details. */
-    public AppInfo load(String packageName, AppInfo fallback) throws Exception {
+    /** The main card for the package, or the given summary when the API has no details. */
+    public AppInfo loadCard(String packageName, AppInfo fallback) throws Exception {
         try {
-            Object response = client.request("GET", Urls.BACK + "/applicationData/overallInfo/" + packageName, null);
+            Object response = client.request("GET",
+                    Urls.BACK + "/applicationData/overallInfo/" + Urls.encodePathSegment(packageName), null);
             JSONObject payload = ((JSONObject) response).optJSONObject("body");
             if (payload != null && !payload.optString("packageName", "").isEmpty()) {
-                AppInfo app = AppInfo.fromOverallInfo(payload);
-                app.versionHistory = loadVersionHistory(app.appId);
-                loadReviewSummary(app);
-                loadRatingBreakdown(app);
-                loadDeveloperApps(app);
-                return app;
+                return AppInfo.fromOverallInfo(payload);
             }
-        } catch (Exception overallError) {
-            // Any overallInfo failure (HTTP 404/400, network) falls through to the batch card.
+        } catch (Exception e) {
+            // Falls through to the batch card; a rate-limit error is reported by that request too.
+            Log.w(TAG, "overallInfo unavailable, using batch card: " + e.getClass().getSimpleName());
         }
         JSONArray results = (JSONArray) client.request("POST", Urls.BACK + "/v2/showcase/store-app",
                 new JSONObject().put("packageNames", new JSONArray().put(packageName)));
@@ -51,10 +54,35 @@ public final class DetailsRepository {
                 ? AppInfo.fromDetails(results.optJSONObject(0)) : fallback;
     }
 
-    /** Best-effort release-note history; an empty list is a valid outcome. */
+    /**
+     * Fills the optional blocks of {@code app} one by one. Each block is best-effort: a
+     * failure leaves that block empty and the loop continues with the next one.
+     * Before each block {@code stillWanted} is checked, so a card that was closed stops
+     * consuming the request budget. {@code onUpdated} runs after every block that changed
+     * the card.
+     *
+     * @return false when the loop stopped early because {@code stillWanted} turned false
+     */
+    public boolean loadExtras(AppInfo app, BooleanSupplier stillWanted, Runnable onUpdated) {
+        if (app.appId > 0) {
+            if (!stillWanted.getAsBoolean()) return false;
+            List<AppVersion> history = loadVersionHistory(app.appId);
+            if (!history.isEmpty()) {
+                app.versionHistory = history;
+                onUpdated.run();
+            }
+        }
+        if (!stillWanted.getAsBoolean()) return false;
+        if (loadReviewSummary(app)) onUpdated.run();
+        if (!stillWanted.getAsBoolean()) return false;
+        if (loadRatingBreakdown(app)) onUpdated.run();
+        if (!stillWanted.getAsBoolean()) return false;
+        if (loadDeveloperApps(app)) onUpdated.run();
+        return true;
+    }
+
     private List<AppVersion> loadVersionHistory(long appId) {
         List<AppVersion> history = new ArrayList<>();
-        if (appId <= 0) return history;
         try {
             Object response = client.request("GET", Urls.BACK + "/applicationData/allAppVersionWhatsNew/" + appId, null);
             JSONObject payload = ((JSONObject) response).optJSONObject("body");
@@ -65,80 +93,65 @@ public final class DetailsRepository {
                     if (item != null) history.add(AppVersion.fromJson(item));
                 }
             }
-        } catch (Exception ignored) {
-            // History is optional enrichment; the card stays usable without it.
+        } catch (Exception e) {
+            Log.w(TAG, "Version history unavailable: " + e.getClass().getSimpleName());
         }
         return history;
     }
 
-    /** Loads the privacy-preserving positive/negative topic summary for an app. */
-    private void loadReviewSummary(AppInfo app) {
+    /** Privacy-preserving positive/negative topic summary. Returns true when filled. */
+    private boolean loadReviewSummary(AppInfo app) {
         try {
-            String packageName = encodePathSegment(app.packageName);
             JSONObject response = (JSONObject) client.request("GET", Urls.SHOWCASE
-                    + "/feedbacks/v1/showcase/mobile/comment/summaries/" + packageName, null);
-            app.positiveReviewTopics = stringList(response.optJSONArray("positive"));
-            app.negativeReviewTopics = stringList(response.optJSONArray("negative"));
-        } catch (Exception ignored) {
-            // The summary is optional; keep the regular app card available.
+                    + "/feedbacks/v1/showcase/mobile/comment/summaries/" + Urls.encodePathSegment(app.packageName), null);
+            app.positiveReviewTopics = JsonUtils.stringList(response.optJSONArray("positive"), false);
+            app.negativeReviewTopics = JsonUtils.stringList(response.optJSONArray("negative"), false);
+            return !app.positiveReviewTopics.isEmpty() || !app.negativeReviewTopics.isEmpty();
+        } catch (Exception e) {
+            Log.w(TAG, "Review summary unavailable: " + e.getClass().getSimpleName());
+            return false;
         }
     }
 
-    /** Loads the tested 1–5 star counts. The overall rating is already in overallInfo. */
-    private void loadRatingBreakdown(AppInfo app) {
+    /** Tested 1–5 star counts. The overall rating is already in the card. */
+    private boolean loadRatingBreakdown(AppInfo app) {
         try {
-            String packageName = encodeQueryValue(app.packageName);
             JSONObject response = (JSONObject) client.request("GET", Urls.SHOWCASE
-                    + "/feedbacks/comment/ratingDetails?packageName=" + packageName, null);
+                    + "/feedbacks/comment/ratingDetails?packageName=" + Urls.encodeQueryValue(app.packageName), null);
             JSONObject body = response.optJSONObject("body");
-            if (body == null) return;
+            if (body == null) return false;
             app.ratingCounts[0] = body.optLong("oneRatingsCount", 0);
             app.ratingCounts[1] = body.optLong("twoRatingsCount", 0);
             app.ratingCounts[2] = body.optLong("threeRatingsCount", 0);
             app.ratingCounts[3] = body.optLong("fourRatingsCount", 0);
             app.ratingCounts[4] = body.optLong("fiveRatingsCount", 0);
             app.allRatingsCount = body.optLong("allRatingsCount", 0);
-        } catch (Exception ignored) {
-            // A missing aggregate should not block details.
+            return app.allRatingsCount > 0;
+        } catch (Exception e) {
+            Log.w(TAG, "Rating breakdown unavailable: " + e.getClass().getSimpleName());
+            return false;
         }
     }
 
-    /** Loads a small set of other public app summaries from the same developer. */
-    private void loadDeveloperApps(AppInfo app) {
-        if (app.publicCompanyId.isEmpty()) return;
+    /** A small set of other public app summaries from the same developer. */
+    private boolean loadDeveloperApps(AppInfo app) {
+        if (app.publicCompanyId.isEmpty()) return false;
         try {
-            String companyId = encodePathSegment(app.publicCompanyId);
             JSONObject response = (JSONObject) client.request("GET", Urls.BACK
-                    + "/applicationData/devs/" + companyId + "/apps?limit=6", null);
+                    + "/applicationData/devs/" + Urls.encodePathSegment(app.publicCompanyId) + "/apps?limit=6", null);
             JSONObject body = response.optJSONObject("body");
             JSONArray elements = body == null ? null : body.optJSONArray("elements");
-            if (elements == null) return;
+            if (elements == null) return false;
             for (int i = 0; i < elements.length(); i++) {
                 JSONObject item = elements.optJSONObject(i);
                 if (item == null || app.packageName.equals(item.optString("packageName", ""))) continue;
                 AppInfo developerApp = AppInfo.fromDeveloperApp(item);
                 if (!developerApp.packageName.isEmpty()) app.developerApps.add(developerApp);
             }
-        } catch (Exception ignored) {
-            // Developer listings are optional and may be absent for some publishers.
+            return !app.developerApps.isEmpty();
+        } catch (Exception e) {
+            Log.w(TAG, "Developer apps unavailable: " + e.getClass().getSimpleName());
+            return false;
         }
-    }
-
-    private static List<String> stringList(JSONArray array) {
-        List<String> values = new ArrayList<>();
-        if (array == null) return values;
-        for (int i = 0; i < array.length(); i++) {
-            String value = array.optString(i, "").trim();
-            if (!value.isEmpty() && !"null".equals(value)) values.add(value);
-        }
-        return values;
-    }
-
-    private static String encodePathSegment(String value) throws Exception {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8.name()).replace("+", "%20");
-    }
-
-    private static String encodeQueryValue(String value) throws Exception {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
     }
 }

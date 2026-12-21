@@ -6,8 +6,6 @@ import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.os.Build;
 
-import org.json.JSONArray;
-
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -47,18 +45,6 @@ public final class SignatureUtils {
             for (Signature signature : packageInfo.signatures) result.add(sha256(signature.toByteArray()));
         }
         return normalizeSignatures(result);
-    }
-
-    /** Reads a raw JSON string array (null-safe). */
-    public static List<String> stringList(JSONArray array) {
-        List<String> values = new ArrayList<>();
-        if (array != null) {
-            for (int i = 0; i < array.length(); i++) {
-                String value = array.optString(i, "").trim().toLowerCase(Locale.ROOT);
-                if (!value.isEmpty()) values.add(value);
-            }
-        }
-        return values;
     }
 
     /** SHA-256 certificate digests of an installed package, normalized; empty when not installed. */
